@@ -66,10 +66,12 @@ def test_accepts_secret_and_lists_tools(client, path, headers):
     tools = {t["name"]: t for t in r.json()["result"]["tools"]}
     assert set(tools) == {"get_today", "get_diary", "get_weights", "get_trend", "get_coverage",
                           "find_food", "sync_status", "search_foods", "draft_diary_changes",
-                          "confirm_diary_changes"}
-    # confirm_diary_changes is the only tool that changes MFP
+                          "confirm_diary_changes", "get_disruptions", "add_disruption",
+                          "update_disruption", "remove_disruption"}
+    # confirm_diary_changes is the only tool that changes MFP; the disruption tools write locally only
     writers = {n for n, t in tools.items() if not t["annotations"]["readOnlyHint"]}
-    assert writers == {"confirm_diary_changes"}
+    assert writers == {"confirm_diary_changes", "add_disruption", "update_disruption", "remove_disruption"}
+    assert {n for n in writers if tools[n]["annotations"]["openWorldHint"]} == {"confirm_diary_changes"}
     assert tools["confirm_diary_changes"]["annotations"]["destructiveHint"] is True
 
 
@@ -234,3 +236,40 @@ def test_expired_search_shown_as_partial(admin, monkeypatch):
     monkeypatch.setattr(MFPClient, "search_foods", expired)
     r = admin.post("/admin/cookie", data={"admin_token": ADMIN, "cookie": SESSION}, headers={"accept": "text/html"})
     assert "Partly working" in r.text and "search needs a fresher cookie" in r.text
+
+
+def tool(client, name, **arguments):
+    r = call(client, "/mcp", "tools/call", {"name": name, "arguments": arguments},
+             headers={"authorization": f"Bearer {TOKEN}"})
+    return r.json()["result"]
+
+
+def test_disruption_tools_add_update_remove(client):
+    assert tool(client, "get_disruptions")["structuredContent"] == {"disruptions": []}
+    added = tool(client, "add_disruption", from_date="2026-12-23", to_date="2027-01-02", label="Christmas")
+    did = added["structuredContent"]["added"]["id"]
+    assert added["structuredContent"]["disruptions"] == [
+        {"id": did, "from": "2026-12-23", "to": "2027-01-02", "label": "Christmas"}]
+    # a partial update keeps the other fields
+    up = tool(client, "update_disruption", id=did, to_date="2027-01-04")["structuredContent"]["updated"]
+    assert up == {"id": did, "from": "2026-12-23", "to": "2027-01-04", "label": "Christmas"}
+    up = tool(client, "update_disruption", id=did, label="Christmas & New Year")["structuredContent"]["updated"]
+    assert (up["from"], up["to"], up["label"]) == ("2026-12-23", "2027-01-04", "Christmas & New Year")
+    assert tool(client, "remove_disruption", id=did)["structuredContent"] == {"removed": did, "disruptions": []}
+
+
+def test_disruption_tool_errors(client):
+    did = tool(client, "add_disruption", from_date="2026-02-01", to_date="2026-02-03", label="Trip")[
+        "structuredContent"]["added"]["id"]
+    for name, args, needle in [
+        ("add_disruption", {"from_date": "2026-03-05", "to_date": "2026-03-01", "label": "x"}, "before"),
+        ("add_disruption", {"from_date": "2026-03-01", "to_date": "2026-03-05", "label": "   "}, "label"),
+        ("update_disruption", {"id": did, "from_date": "2026-02-09"}, "before"),  # would end before it starts
+        ("update_disruption", {"id": did}, "nothing to change"),
+        ("update_disruption", {"id": 999, "label": "x"}, "no disruption period"),
+        ("remove_disruption", {"id": 999}, "no disruption period"),
+    ]:
+        result = tool(client, name, **args)
+        assert result["isError"] and needle in result["content"][0]["text"], (name, args, result)
+    assert tool(client, "get_disruptions")["structuredContent"]["disruptions"] == [
+        {"id": did, "from": "2026-02-01", "to": "2026-02-03", "label": "Trip"}]

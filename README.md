@@ -35,6 +35,10 @@ claude.ai ─▶ reverse proxy (TLS) ─▶ mfp-mcp :8000   (/mcp, /admin/cookie
 | `get_coverage(from_date, to_date, partial_fraction)` | Unlogged, partial and unsynced days, plus Quick Add usage |
 | `find_food(query, limit)` | Foods you've logged before, with counts, dates and average nutrients |
 | `sync_status` | Last good sync, cookie health and age, data ranges and recent errors |
+| `get_disruptions` | The dashboard's disruption periods, with ids |
+| `add_disruption(from_date, to_date, label)` | Add a disruption period. Stored in this server only; MFP is not touched |
+| `update_disruption(id, from_date, to_date, label)` | Change a period's dates and/or label; omitted fields are kept |
+| `remove_disruption(id)` | Remove a period |
 | `search_foods(query, limit)` | MFP food database search: `food_id`, serving sizes with per-serving kcal and macros; foods you've logged before come first |
 | `draft_diary_changes(add, remove)` | Validates adds and removes against MFP and returns a numbered list and a `draft_id`. **Writes nothing.** |
 | `confirm_diary_changes(draft_id)` | **The only tool that writes to MFP.** Applies a draft, then re-syncs the days it touched |
@@ -193,7 +197,7 @@ A window selector (14, 30 or 90 days) scopes everything on the page. The window 
 | Coverage strip | One cell per day for weight and diary: reading / none, logged / under-logged / unlogged / not synced |
 | Charts | Daily readings, 7-day mean (broken at gaps, never interpolated) and OLS fit; daily kcal bars with the goal and a 7-day mean of logged days (drawn where at least 5 of the 7 are logged). Unlogged days are empty slots, not zero bars |
 | Flagged days | Logged days with a logging-quality note. Fewer than 5 entries and under 60% of the goal logged is "probably incomplete"; fewer than 5 entries with normal or high kcal is "coarsely logged"; any Quick Add is "nutrients incomplete". Flagged days stay in the intake average |
-| Disruption periods | Date ranges (holidays, illness) you add or remove. Their days are hatched on the charts and left out of every fit and of the intake average |
+| Disruption periods | Date ranges (holidays, illness) you add or remove, here or by asking Claude (the `*_disruption` tools). Their days are hatched on the charts and left out of every fit and of the intake average |
 | Details | Full statistics, all readings, all diary totals, and a CSV download of the window |
 
 How the numbers are made:

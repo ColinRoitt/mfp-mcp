@@ -46,13 +46,18 @@ def list_disruptions(conn: sqlite3.Connection) -> list[dict]:
     ]
 
 
-def add_disruption(conn: sqlite3.Connection, start: str, end: str, label: str) -> dict:
-    s, e = queries.parse_range(start, end, max_days=366)
+def _clean_label(label: str) -> str:
     label = " ".join(str(label).split())
     if not label:
         raise QueryError("label is required")
     if len(label) > MAX_LABEL:
         raise QueryError(f"label is too long (max {MAX_LABEL} characters)")
+    return label
+
+
+def add_disruption(conn: sqlite3.Connection, start: str, end: str, label: str) -> dict:
+    s, e = queries.parse_range(start, end, max_days=366)
+    label = _clean_label(label)
     if conn.execute("SELECT COUNT(*) FROM disruptions").fetchone()[0] >= MAX_DISRUPTIONS:
         raise QueryError("too many disruption periods; remove one first")
     cur = conn.execute(
@@ -60,6 +65,21 @@ def add_disruption(conn: sqlite3.Connection, start: str, end: str, label: str) -
         (s.isoformat(), e.isoformat(), label, db.utcnow()),
     )
     return {"id": cur.lastrowid, "from": s.isoformat(), "to": e.isoformat(), "label": label}
+
+
+def update_disruption(conn: sqlite3.Connection, disruption_id: int, start: str | None = None,
+                      end: str | None = None, label: str | None = None) -> dict:
+    """Change any of a period's dates or label; omitted fields keep their value."""
+    row = conn.execute("SELECT * FROM disruptions WHERE id = ?", (disruption_id,)).fetchone()
+    if row is None:
+        raise QueryError(f"no disruption period with id {disruption_id}")
+    if start is None and end is None and label is None:
+        raise QueryError("nothing to change: give from_date, to_date or label")
+    s, e = queries.parse_range(start or row["start_date"], end or row["end_date"], max_days=366)
+    label = row["label"] if label is None else _clean_label(label)
+    conn.execute("UPDATE disruptions SET start_date = ?, end_date = ?, label = ? WHERE id = ?",
+                 (s.isoformat(), e.isoformat(), label, disruption_id))
+    return {"id": disruption_id, "from": s.isoformat(), "to": e.isoformat(), "label": label}
 
 
 def remove_disruption(conn: sqlite3.Connection, disruption_id: int) -> bool:

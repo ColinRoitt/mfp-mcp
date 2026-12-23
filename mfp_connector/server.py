@@ -61,6 +61,9 @@ STATUS_MIN_INTERVAL = 60  # ...and let "Check now" re-run it at most once a minu
 DateStr = Annotated[str, Field(description="Date, YYYY-MM-DD", pattern=r"^\d{4}-\d{2}-\d{2}$")]
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
 READ_ONLY_REMOTE = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+# Disruption periods live only in the local database: nothing leaves this server.
+LOCAL_WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+LOCAL_EDIT = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
 WRITES_MFP = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True)
 
 
@@ -90,6 +93,11 @@ Adding or removing diary entries ALWAYS takes two steps:
    confirm_diary_changes with the draft_id. Never confirm a draft the user hasn't seen and approved, and
    never confirm in the same response that created the draft. If they want changes, make a new draft.
 Prefer foods the user has logged before (times_you_logged_it) and verified foods. At most 15 writes per hour.
+
+Disruption periods are date ranges (holidays, illness, travel) that the user's weight & intake dashboard leaves
+out of its trend fits and intake average. They live only in this server's database, never in MyFitnessPal, and
+do not change what get_trend returns. Call get_disruptions before changing or removing one, to get its id. When
+the user asks to add, change or remove one, do it and tell them the resulting dates and label.
 """
 
 
@@ -358,7 +366,7 @@ class App:
 
 
 def build_mcp(app: App) -> MCPServer:
-    mcp = MCPServer(name="mfp", title="MyFitnessPal diary (read-only)", instructions=INSTRUCTIONS, version="0.2.0")
+    mcp = MCPServer(name="mfp", title="MyFitnessPal diary", instructions=INSTRUCTIONS, version="0.3.0")
 
     async def run(fn, *args) -> dict:
         def work():
@@ -474,6 +482,43 @@ def build_mcp(app: App) -> MCPServer:
     async def sync_status() -> dict[str, Any]:
         """Sync health: last successful sync, cookie health, data ranges and recent errors."""
         return await run(queries.sync_status, cookie.info(app.settings.db_path))
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_disruptions() -> dict[str, Any]:
+        """Disruption periods: date ranges the dashboard leaves out of its trend fits and intake average.
+        Returns each period's id, dates and label."""
+        return {"disruptions": await run(dash.list_disruptions)}
+
+    @mcp.tool(annotations=LOCAL_WRITE)
+    async def add_disruption(
+        from_date: DateStr,
+        to_date: DateStr,
+        label: Annotated[str, Field(min_length=1, max_length=dash.MAX_LABEL, description="Short name, e.g. 'Christmas'")],
+    ) -> dict[str, Any]:
+        """Add a disruption period (inclusive dates, at most 366 days). Stored in this server only; MyFitnessPal
+        is not touched."""
+        return {"added": await run(dash.add_disruption, from_date, to_date, label),
+                "disruptions": await run(dash.list_disruptions)}
+
+    @mcp.tool(annotations=LOCAL_EDIT)
+    async def update_disruption(
+        id: Annotated[int, Field(description="id from get_disruptions")],
+        from_date: DateStr | None = None,
+        to_date: DateStr | None = None,
+        label: Annotated[str | None, Field(min_length=1, max_length=dash.MAX_LABEL)] = None,
+    ) -> dict[str, Any]:
+        """Change a disruption period's dates and/or label. Fields left out keep their current value."""
+        return {"updated": await run(dash.update_disruption, id, from_date, to_date, label),
+                "disruptions": await run(dash.list_disruptions)}
+
+    @mcp.tool(annotations=LOCAL_EDIT)
+    async def remove_disruption(
+        id: Annotated[int, Field(description="id from get_disruptions")],
+    ) -> dict[str, Any]:
+        """Remove a disruption period. Its days go back into the dashboard's fits and intake average."""
+        if not await run(dash.remove_disruption, id):
+            raise ToolError(f"no disruption period with id {id}")
+        return {"removed": id, "disruptions": await run(dash.list_disruptions)}
 
     @mcp.custom_route(ADMIN_PATH, methods=["GET", "POST"], include_in_schema=False)
     async def admin_cookie(request: Request):
