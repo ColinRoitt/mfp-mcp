@@ -66,7 +66,7 @@ def test_accepts_secret_and_lists_tools(client, path, headers):
     tools = {t["name"]: t for t in r.json()["result"]["tools"]}
     assert set(tools) == {"get_today", "get_diary", "get_weights", "get_trend", "get_coverage",
                           "find_food", "sync_status", "search_foods", "draft_diary_changes",
-                          "confirm_diary_changes", "get_disruptions", "add_disruption",
+                          "confirm_diary_changes", "get_dashboard", "get_disruptions", "add_disruption",
                           "update_disruption", "remove_disruption"}
     # confirm_diary_changes is the only tool that changes MFP; the disruption tools write locally only
     writers = {n for n, t in tools.items() if not t["annotations"]["readOnlyHint"]}
@@ -273,3 +273,31 @@ def test_disruption_tool_errors(client):
         assert result["isError"] and needle in result["content"][0]["text"], (name, args, result)
     assert tool(client, "get_disruptions")["structuredContent"]["disruptions"] == [
         {"id": did, "from": "2026-02-01", "to": "2026-02-03", "label": "Trip"}]
+
+
+def test_get_dashboard_matches_the_dashboard_and_omits_days_by_default(client, monkeypatch):
+    from datetime import date
+
+    from mfp_connector import dash, server
+    monkeypatch.setattr(server.App, "local_today", lambda self: date(2026, 1, 4))
+    out = tool(client, "get_dashboard")["structuredContent"]
+    assert out["window"] == {"days": 14, "from": "2025-12-21", "to": "2026-01-03", "today": "2026-01-04",
+                             "ends_today": False}
+    assert "days" not in out and out["trend"] is None and out["trend_unavailable"]["reason"] == "too_few"
+    assert out["coverage"]["logged"] == 2 and out["freshness"]["stale"] and out["notes"] == dash.NOTES
+    full = tool(client, "get_dashboard", days=30, include_days=True)["structuredContent"]
+    assert len(full["days"]) == 30 and [d["diary"] for d in full["days"][-3:]] == ["logged", "unlogged", "logged"]
+    # the summary is the full result minus the per-day rows
+    assert set(out) - {"notes", "freshness"} == set(full) - {"notes", "freshness", "days"}
+    assert tool(client, "get_dashboard", days=7)["isError"]
+
+
+def test_get_dashboard_leaves_disruption_periods_out(client, monkeypatch):
+    from datetime import date
+
+    from mfp_connector import server
+    monkeypatch.setattr(server.App, "local_today", lambda self: date(2026, 1, 4))
+    tool(client, "add_disruption", from_date="2026-01-01", to_date="2026-01-03", label="Away")
+    out = tool(client, "get_dashboard")["structuredContent"]
+    assert out["coverage"]["disrupted"] == 3 and out["intake"]["days"] == 0 and out["intake"]["disrupted_excluded"] == 2
+    assert out["disruptions"][0]["overlaps_window"]

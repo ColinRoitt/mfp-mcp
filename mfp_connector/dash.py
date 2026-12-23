@@ -37,6 +37,20 @@ LOW_ENTRIES = 5              # fewer entries than this is a "low entry count"
 INCOMPLETE_KCAL_FRACTION = 0.6   # ...and below this share of the day's goal it is "probably incomplete"
 
 
+# How to read window(): sent with the MCP tool so the numbers are not quoted without their basis.
+NOTES = [
+    "The window ends today if today has a weight reading, otherwise yesterday. Today's diary is 'in_progress' "
+    "and is not counted as logged, flagged or missing.",
+    "Fits use one point per day, skip disruption periods and need at least 8 readings. `trend.detectable` is "
+    "whether the OLS rate is at least `mde_per_week` (the smallest rate detectable at 80% power).",
+    "Intake averages cover every complete logged day outside disruption periods, flagged or not. "
+    "`intake.without_incomplete` drops only 'probably incomplete' days and is a sensitivity check.",
+    "Implied maintenance = average intake - weekly rate / 7 x 3,500 kcal/lb. Its range covers rate uncertainty "
+    "only, not logging error.",
+    "`sync.stale` uses the dashboard's 36-hour limit; `freshness.stale` uses the 26-hour limit of the other tools.",
+]
+
+
 # -- disruption periods ------------------------------------------------------
 
 def list_disruptions(conn: sqlite3.Connection) -> list[dict]:

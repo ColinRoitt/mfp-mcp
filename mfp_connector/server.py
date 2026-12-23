@@ -96,7 +96,8 @@ Prefer foods the user has logged before (times_you_logged_it) and verified foods
 
 Disruption periods are date ranges (holidays, illness, travel) that the user's weight & intake dashboard leaves
 out of its trend fits and intake average. They live only in this server's database, never in MyFitnessPal, and
-do not change what get_trend returns. Call get_disruptions before changing or removing one, to get its id. When
+do not change what get_trend returns. get_dashboard returns the dashboard's own figures, with those periods left
+out; prefer it over get_trend when the user asks how they are doing, and use get_trend for arbitrary date ranges. Call get_disruptions before changing or removing one, to get its id. When
 the user asks to add, change or remove one, do it and tell them the resulting dates and label.
 """
 
@@ -482,6 +483,27 @@ def build_mcp(app: App) -> MCPServer:
     async def sync_status() -> dict[str, Any]:
         """Sync health: last successful sync, cookie health, data ranges and recent errors."""
         return await run(queries.sync_status, cookie.info(app.settings.db_path))
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def get_dashboard(
+        days: Annotated[Literal[14, 30, 90], Field(description="Window length in days")] = 14,
+        include_days: Annotated[bool, Field(
+            description="Also return one row per day (weight, 7-day means, diary totals, flags). Large for 90 days")] = False,
+    ) -> dict[str, Any]:
+        """The figures on the user's weight & intake dashboard for a 14-, 30- or 90-day window, computed the
+        same way: 7-day mean, rate with CI, detection floor, intake vs goal (with the sensitivity figure),
+        implied maintenance, coverage, flagged days and disruption periods. Unlike get_trend, the fits leave
+        out disruption periods. Use this when the user asks about their trend, rate, intake gap or maintenance,
+        so the numbers match what they see. `trend` is null when there are too few readings; say why from
+        `trend_unavailable` rather than estimating one."""
+        def work(conn):
+            out = dash.window(conn, days, app.local_today())
+            if not include_days:
+                del out["days"]
+            out["notes"] = dash.NOTES
+            out["freshness"] = queries.freshness(conn)
+            return out
+        return await run(work)
 
     @mcp.tool(annotations=READ_ONLY)
     async def get_disruptions() -> dict[str, Any]:

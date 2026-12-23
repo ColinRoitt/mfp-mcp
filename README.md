@@ -35,6 +35,7 @@ claude.ai ─▶ reverse proxy (TLS) ─▶ mfp-mcp :8000   (/mcp, /admin/cookie
 | `get_coverage(from_date, to_date, partial_fraction)` | Unlogged, partial and unsynced days, plus Quick Add usage |
 | `find_food(query, limit)` | Foods you've logged before, with counts, dates and average nutrients |
 | `sync_status` | Last good sync, cookie health and age, data ranges and recent errors |
+| `get_dashboard(days, include_days)` | The dashboard's own figures for a 14-, 30- or 90-day window: 7-day mean, rate, detection floor, intake vs goal, implied maintenance, coverage, flagged days. Fits leave out disruption periods. `include_days` adds one row per day |
 | `get_disruptions` | The dashboard's disruption periods, with ids |
 | `add_disruption(from_date, to_date, label)` | Add a disruption period. Stored in this server only; MFP is not touched |
 | `update_disruption(id, from_date, to_date, label)` | Change a period's dates and/or label; omitted fields are kept |
