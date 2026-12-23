@@ -10,6 +10,10 @@ path segment (``/mcp/<token>``) for clients that can't send custom headers.
 
 ``/admin/cookie`` (form + JSON) replaces the MFP session cookie. It has its own
 admin token, sent in the request body, so the MCP token alone can't change it.
+
+``/admin/dash`` is a weight & intake dashboard over the same database. It shows
+personal data, so it sits behind a sign-in with the admin token, which sets a
+signed, HttpOnly, SameSite=Strict session cookie scoped to ``/admin/dash``.
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ import hmac
 import html
 import json
 import logging
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
@@ -30,9 +35,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
-from . import admin_page, alerts, cookie, db, queries, writes
+from . import admin_page, alerts, cookie, dash, dash_page, db, queries, writes
 from .client import MFPClient, MFPError
 from .config import ConfigError, Settings
 from .sync import Syncer, SyncFailed
@@ -41,7 +46,14 @@ log = logging.getLogger(__name__)
 
 MCP_PATH = "/mcp"
 ADMIN_PATH = "/admin/cookie"
-PUBLIC_PATHS = ("/healthz", ADMIN_PATH)  # the admin route checks its own token
+DASH_PATH = "/admin/dash"
+DASH_PATHS = (DASH_PATH, DASH_PATH + "/login", DASH_PATH + "/logout", DASH_PATH + "/data",
+              DASH_PATH + "/disruptions")
+# These routes do their own checks: the admin token, or a dashboard session made from it.
+PUBLIC_PATHS = ("/healthz", ADMIN_PATH, *DASH_PATHS)
+DASH_COOKIE = "mfp_dash"
+DASH_SESSION_TTL = 30 * 86400
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "testserver")
 MIN_TOKEN_LENGTH = 32
 MAX_ADMIN_BODY = 32 * 1024
 STATUS_TTL = 600          # cache the public cookie-status check for 10 minutes...
@@ -145,6 +157,26 @@ class AccessLog:
             if path.startswith(MCP_PATH + "/"):
                 path = MCP_PATH + "/<redacted>"
             log.info("%s %s -> %s", scope["method"], path, status.get("code", "-"))
+
+
+def _session_sig(admin_token: str, expires: int) -> str:
+    return hmac.new(admin_token.encode(), f"dash-session:{expires}".encode(), "sha256").hexdigest()
+
+
+def make_session(admin_token: str, now: float | None = None) -> str:
+    """A stateless session value: expiry plus an HMAC keyed by the admin token.
+    Rotating the admin token signs everyone out."""
+    expires = int((time.time() if now is None else now) + DASH_SESSION_TTL)
+    return f"{expires}.{_session_sig(admin_token, expires)}"
+
+
+def valid_session(admin_token: str | None, value: str | None, now: float | None = None) -> bool:
+    if not admin_token or not value:
+        return False
+    expires, _, sig = value.partition(".")
+    if not expires.isdigit() or int(expires) < (time.time() if now is None else now):
+        return False
+    return hmac.compare_digest(sig.encode(), _session_sig(admin_token, int(expires)).encode())
 
 
 class FailureGuard:
@@ -483,6 +515,98 @@ def build_mcp(app: App) -> MCPServer:
                 f", but the follow-up refresh failed: {refresh.get('error')}")
         return await reply(200 if result["ok"] else 400, result)
 
+    # -- dashboard ---------------------------------------------------------
+    no_store = {"Cache-Control": "no-store"}
+
+    def signed_in(request: Request) -> bool:
+        return valid_session(app.admin_token, request.cookies.get(DASH_COOKIE))
+
+    def same_origin(request: Request) -> bool:
+        """Browsers send Origin on cross-site POSTs; scripts without one still need the session."""
+        origin = request.headers.get("origin")
+        return origin is None or origin.partition("://")[2] == request.headers.get("host", "")
+
+    def dash_html(body: str, nonce: str, status: int = 200):
+        return HTMLResponse(body, status_code=status, headers={
+            **no_store, "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": dash_page.csp(nonce),
+        })
+
+    async def dash_work(fn, *args):
+        def work():
+            conn = app.conn()
+            try:
+                return fn(conn, *args)
+            finally:
+                conn.close()
+        return await anyio.to_thread.run_sync(work)
+
+    @mcp.custom_route(DASH_PATH, methods=["GET"], include_in_schema=False)
+    async def dash_index(request: Request):
+        if not app.admin_token:
+            return PlainTextResponse("not found", status_code=404)
+        nonce = secrets.token_urlsafe(16)
+        if not signed_in(request):
+            return dash_html(dash_page.login(nonce), nonce)
+        return dash_html(dash_page.render(nonce), nonce)
+
+    @mcp.custom_route(DASH_PATH + "/login", methods=["POST"], include_in_schema=False)
+    async def dash_login(request: Request):
+        if not app.admin_token:
+            return PlainTextResponse("not found", status_code=404)
+        nonce = secrets.token_urlsafe(16)
+        if app.admin_guard.locked():
+            return dash_html(dash_page.login(nonce, "Too many failed attempts; try again later."), nonce, 429)
+        fields = await _read_fields(request)
+        if fields is None:
+            return dash_html(dash_page.login(nonce, "Request too large."), nonce, 413)
+        if not hmac.compare_digest(fields.get("admin_token", "").encode(), app.admin_token.encode()):
+            app.admin_guard.fail()
+            log.warning("dashboard sign-in: bad token")
+            return dash_html(dash_page.login(nonce, "Wrong admin token."), nonce, 403)
+        resp = RedirectResponse(DASH_PATH, status_code=303, headers=no_store)
+        resp.set_cookie(DASH_COOKIE, make_session(app.admin_token), max_age=DASH_SESSION_TTL, path=DASH_PATH,
+                        httponly=True, samesite="strict", secure=request.url.hostname not in LOCAL_HOSTS)
+        return resp
+
+    @mcp.custom_route(DASH_PATH + "/logout", methods=["POST"], include_in_schema=False)
+    async def dash_logout(_: Request):
+        resp = RedirectResponse(DASH_PATH, status_code=303, headers=no_store)
+        resp.delete_cookie(DASH_COOKIE, path=DASH_PATH)
+        return resp
+
+    @mcp.custom_route(DASH_PATH + "/data", methods=["GET"], include_in_schema=False)
+    async def dash_data(request: Request):
+        if not signed_in(request):
+            return JSONResponse({"error": "unauthorized"}, status_code=401, headers=no_store)
+        try:
+            days = int(request.query_params.get("days", dash.WINDOWS[0]))
+            return JSONResponse(await dash_work(dash.window, days, app.local_today()), headers=no_store)
+        except (ValueError, queries.QueryError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400, headers=no_store)
+
+    @mcp.custom_route(DASH_PATH + "/disruptions", methods=["POST"], include_in_schema=False)
+    async def dash_disruptions(request: Request):
+        if not signed_in(request) or not same_origin(request):
+            return JSONResponse({"error": "unauthorized"}, status_code=401, headers=no_store)
+        if not request.headers.get("content-type", "").startswith("application/json"):
+            return JSONResponse({"error": "send JSON"}, status_code=415, headers=no_store)
+        fields = await _read_fields(request)
+        if fields is None:
+            return JSONResponse({"error": "request too large"}, status_code=413, headers=no_store)
+        try:
+            if fields.get("action") == "add":
+                result = await dash_work(dash.add_disruption, fields.get("from", ""), fields.get("to", ""),
+                                         fields.get("label", ""))
+            elif fields.get("action") == "remove":
+                result = {"removed": await dash_work(dash.remove_disruption, int(fields.get("id", "")))}
+            else:
+                raise queries.QueryError("action must be 'add' or 'remove'")
+        except (ValueError, queries.QueryError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400, headers=no_store)
+        return JSONResponse({"ok": True, **result}, headers=no_store)
+
     @mcp.custom_route("/healthz", methods=["GET"], include_in_schema=False)
     async def healthz(_: Request):
         return JSONResponse({"ok": True})
@@ -498,7 +622,13 @@ def build_asgi(settings: Settings, token: str, allowed_hosts: list[str], admin_t
             raise ConfigError(f"MFP_ADMIN_TOKEN must be at least {MIN_TOKEN_LENGTH} characters")
         if hmac.compare_digest(admin_token.encode(), token.encode()):
             raise ConfigError("MFP_ADMIN_TOKEN must differ from MFP_MCP_TOKEN")
-    db.connect(settings.db_path).close()  # create schema up front
+    conn = db.connect(settings.db_path)  # create schema up front
+    try:
+        dash.seed_disruptions(conn, dash.parse_seed(settings.disruption_seed))
+    except (ValueError, queries.QueryError) as e:
+        raise ConfigError(f"MFP_DISRUPTIONS_SEED: {e}") from None
+    finally:
+        conn.close()
     mcp = build_mcp(App(settings, admin_token))
     starlette_app = mcp.streamable_http_app(
         streamable_http_path=MCP_PATH,

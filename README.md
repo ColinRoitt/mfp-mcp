@@ -7,7 +7,7 @@ MFP web API ◀── mfp-sync (nightly 03:30) ───┐
      ▲                                      ▼
      └── mfp-mcp (today refresh, ≤1/5 min) ─▶ ./data/mfp.db
                     │
-claude.ai ─▶ reverse proxy (TLS) ─▶ mfp-mcp :8000   (/mcp, /admin/cookie, /healthz)
+claude.ai ─▶ reverse proxy (TLS) ─▶ mfp-mcp :8000   (/mcp, /admin/cookie, /admin/dash, /healthz)
 ```
 
 ## Contents
@@ -180,6 +180,30 @@ The same page shows a **status card**. It says whether the cookie currently work
 
 The saved cookie is stored in `data/mfp_cookie` (mode 600, with a `.json` file next to it recording when it was saved), and it takes precedence over `secrets/mfp_cookie`. After 5 wrong admin tokens in 10 minutes, the page locks for 10 minutes.
 
+## Dashboard
+
+`https://mfp.example.com/admin/dash` is a weight and intake dashboard over the local mirror. Sign in with the admin token. It reads the database only; it never calls MyFitnessPal.
+
+A window selector (14, 30 or 90 days) scopes everything on the page. The window ends today if today has a weight reading, otherwise yesterday. Today's diary is shown as "in progress" and is never counted as logged, flagged or missing.
+
+| Section | What it shows |
+|---|---|
+| Tiles | 7-day mean (with the change against 7 and 28 days ago), rate (OLS, lb/week and % body weight, 95% CI), intake gap against goal, implied maintenance |
+| Reliability strip | Coverage, the detection floor (smallest rate the window can detect at 80% power), and whether OLS, Theil–Sen and Mann–Kendall agree on direction |
+| Coverage strip | One cell per day for weight and diary: reading / none, logged / under-logged / unlogged / not synced |
+| Charts | Daily readings, 7-day mean (broken at gaps, never interpolated) and OLS fit; daily kcal bars with the goal and a 7-day mean. Unlogged days are empty slots, not zero bars |
+| Flagged days | Logged days that look under-logged: fewer than 10 entries, sodium under 500 mg, fibre under 10 g, or any Quick Add. They are left out of the intake average; the page gives the average with and without them |
+| Disruption periods | Date ranges (holidays, illness) you add or remove. Their days are hatched on the charts and left out of every fit and of the intake average |
+| Details | Full statistics, all readings, all diary totals, and a CSV download of the window |
+
+How the numbers are made:
+
+- Fits use one point per day (the mean of that day's readings) and need at least 8 days with a reading outside disruption periods. With fewer, the rate, maintenance and reliability figures are not shown.
+- Detection floor = 2.80 × the HAC standard error of the weekly slope (two-sided 5%, 80% power).
+- Implied maintenance = average intake − weekly rate ÷ 7 × 3,500 kcal/lb. Its range comes from the rate's confidence interval only; it needs at least 7 usable diary days.
+- The goal is the current MFP goal for each weekday; past goal changes are not tracked.
+- "Stale" means no successful sync for 36 hours. A failed or stale sync shows a banner and the last-known data.
+
 ## Alerts
 
 `secrets/mfp_alert_url` holds an ntfy topic URL (`https://ntfy.sh/<long-random-topic>`, or your own ntfy server) or a Discord webhook URL. An empty file means alerts are off. For ntfy, subscribe to the topic in the ntfy app.
@@ -248,6 +272,7 @@ To test alerts, run `docker compose run --rm sync alert-test`. A changed URL is 
 | `PUID` / `PGID` | `1000` | Container user; must own `data/` and `secrets/` |
 | `MFP_COOKIE`, `MFP_UA`, `MFP_MCP_TOKEN`, `MFP_ADMIN_TOKEN`, `MFP_ALERT_URL` | | Secrets. Each also has a `*_FILE` form, which compose uses to point at `/run/secrets/*` |
 | `MFP_ALLOWED_HOSTS` | `localhost:*,127.0.0.1:*` | Read by `serve`; compose sets it from `MFP_PUBLIC_HOST` |
+| `MFP_DISRUPTIONS_SEED` | (none) | Dashboard disruption periods inserted once on first start: `YYYY-MM-DD..YYYY-MM-DD Label`, `;`-separated. Removing one later is not undone by a restart |
 | `MFP_COOKIE_OVERRIDE` | `<db dir>/mfp_cookie` | Where `/admin/cookie` saves the cookie |
 
 ### MFP endpoints used (from the phase 0 spike)
@@ -293,6 +318,8 @@ Each sync replaces whole days in one transaction, so edits and deletions in MFP 
 | `server.py` | MCP server, auth middleware and `/admin/cookie` |
 | `cookie.py` | Cookie normalising and the saved-cookie override |
 | `admin_page.py` | The `/admin/cookie` page: status card, update form and guide |
+| `dash.py` | Data behind the dashboard: window, coverage, fits, intake, flags and disruption periods |
+| `dash_page.py` | The `/admin/dash` page: sign-in form and the dashboard (inline SVG charts, no external assets) |
 | `alerts.py` | ntfy/Discord notifications |
 | `writes.py` | The draft and confirm flow, write limits and audit log |
 | `__main__.py` | CLI and scheduler |
@@ -315,7 +342,8 @@ MFP_MCP_TOKEN=$(python3 -c "import secrets;print(secrets.token_urlsafe(32))") \
 
 ## Security
 
-- Every request needs the MCP token except `/healthz` (no data) and `/admin/cookie`. The admin page requires its own admin token, sent in the POST body, and won't accept the MCP token. Tokens are compared in constant time and must be at least 32 characters.
+- `/admin/dash` shows diary and weight data, so it needs a sign-in with the admin token. That sets a 30-day session cookie (HMAC of the expiry keyed by the admin token; HttpOnly, SameSite=Strict, Secure, scoped to `/admin/dash`). Rotating the admin token signs every browser out. Wrong tokens count towards the same lockout as `/admin/cookie`.
+- Every request needs the MCP token except `/healthz` (no data), `/admin/cookie` and `/admin/dash`. The admin page requires its own admin token, sent in the POST body, and won't accept the MCP token. Tokens are compared in constant time and must be at least 32 characters.
 - `/mcp` rejects any `Host` other than `MFP_PUBLIC_HOST` (DNS-rebinding protection).
 - Logs redact the path token and never print headers or cookies. Uvicorn's own access log is off, and so is NPM's access log for this host.
 - Containers run as non-root with a read-only root filesystem, no capabilities and `no-new-privileges`. Only `mfp-mcp` is on the `proxy` network, and no host ports are published.

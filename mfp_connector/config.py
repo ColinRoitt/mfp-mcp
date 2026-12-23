@@ -39,6 +39,7 @@ class Settings:
     alert_url: str | None = field(default=None, repr=False)
     public_host: str | None = None
     country: str = "US"  # MFP food database region for search
+    disruption_seed: str | None = None  # dashboard disruption periods to insert once (see dash.parse_seed)
 
     @property
     def admin_url(self) -> str | None:
@@ -64,4 +65,5 @@ class Settings:
             alert_url=_secret("MFP_ALERT_URL"),
             public_host=os.environ.get("MFP_PUBLIC_HOST") or None,
             country=os.environ.get("MFP_COUNTRY", "US").upper(),
+            disruption_seed=os.environ.get("MFP_DISRUPTIONS_SEED") or None,
         )

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .parse import DailyGoal, DiaryEntry, WeightReading, date_range
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS diary_entries (
@@ -112,6 +112,19 @@ CREATE TABLE IF NOT EXISTS write_log (
     error       TEXT
 );
 CREATE INDEX IF NOT EXISTS write_log_at ON write_log(at);
+
+-- Date ranges the dashboard leaves out of every fit (holidays, illness, travel).
+CREATE TABLE IF NOT EXISTS disruptions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_date TEXT NOT NULL,
+    end_date   TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 -- Totals are NULL (not 0) for fetched days with no entries: unlogged, not fasting.
 CREATE VIEW IF NOT EXISTS daily_totals AS

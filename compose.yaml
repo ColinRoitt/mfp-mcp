@@ -27,6 +27,7 @@ services:
       MFP_MCP_TOKEN_FILE: /run/secrets/mfp_mcp_token
       MFP_ADMIN_TOKEN_FILE: /run/secrets/mfp_admin_token
       MFP_ALLOWED_HOSTS: ${MFP_PUBLIC_HOST:?set MFP_PUBLIC_HOST in .env}
+      MFP_DISRUPTIONS_SEED: ${MFP_DISRUPTIONS_SEED:-}
     secrets: [mfp_cookie, mfp_ua, mfp_alert_url, mfp_mcp_token, mfp_admin_token]
     volumes:
       - ./data:/data
