@@ -171,7 +171,7 @@ _PAGE = _HEAD + r"""<body><main>
 'use strict';
 const BASE = '/admin/dash';
 const MINUS = '\u2212';
-const S = {days: 14, data: null, hover: null, geom: null, seq: 0};
+const S = {days: 14, data: null, hover: null, geom: null, seq: 0, showAllFlags: false};
 const $ = (id) => document.getElementById(id);
 
 // -- DOM helpers: text always goes in as text nodes --------------------------
@@ -311,18 +311,23 @@ function renderTiles(d) {
       num(t.pct_bw_per_week, 2) + ' %bw/wk \u00b7 95% CI ' + num(t.ols.ci95_per_week[0], 2) + ' to ' + num(t.ols.ci95_per_week[1], 2),
       'OLS over ' + t.n + ' readings spanning ' + t.span_days + ' days.'));
   }
-  // Intake vs goal: the gap leads
+  // Intake vs goal: the gap leads, over every logged day; the stricter figure is a sensitivity check
   const basis = it.days + ' of ' + c.diary_days + ' complete days' +
-    (it.flagged_excluded ? ' \u00b7 ' + it.flagged_excluded + ' flagged excluded' : '') +
+    (it.flagged_days ? ', ' + it.flagged_days + ' flagged and still counted' : '') +
     (it.disrupted_excluded ? ' \u00b7 ' + it.disrupted_excluded + ' disrupted excluded' : '') +
-    (c.in_progress ? ' \u00b7 today not counted' : '');
+    (c.in_progress ? ' \u00b7 today not counted' : '') + '.';
+  const wo = it.without_incomplete;
+  const sens = !it.days ? '' : wo
+    ? ' Sensitivity: ' + (wo.gap_kcal == null ? num(wo.avg_kcal) + ' kcal/day' : signed(wo.gap_kcal) + ' kcal/day (' + num(wo.avg_kcal) + ' avg)') +
+      ' without the ' + plural(it.incomplete_days, 'probably incomplete day') + '.'
+    : ' Sensitivity: no probably incomplete days, so excluding them changes nothing.';
   if (!it.days) {
-    box.append(tile('Intake vs goal', 'No usable days', null, basis + '.', true));
+    box.append(tile('Intake vs goal', 'No usable days', null, basis, true));
   } else if (it.gap_kcal == null) {
-    box.append(tile('Intake', num(it.avg_kcal) + ' kcal/day', 'No calorie goal synced, so no gap.', basis + '.'));
+    box.append(tile('Intake', num(it.avg_kcal) + ' kcal/day', 'No calorie goal synced, so no gap.', basis + sens));
   } else {
     box.append(tile('Intake vs goal', signed(it.gap_kcal) + ' kcal/day',
-      num(it.avg_kcal) + ' avg against ' + num(it.goal_kcal) + (it.goal_varies ? ' avg goal' : ' goal'), basis + '.'));
+      num(it.avg_kcal) + ' avg against ' + num(it.goal_kcal) + (it.goal_varies ? ' avg goal' : ' goal'), basis + sens));
   }
   if (t) {
     const mt = d.maintenance;
@@ -330,8 +335,8 @@ function renderTiles(d) {
       box.append(tile('Implied maintenance', num(Math.round(mt.kcal / 10) * 10) + ' kcal/day',
         'from intake + weight change, this window',
         'Range ' + num(Math.round(mt.range_kcal[0] / 10) * 10) + ' to ' + num(Math.round(mt.range_kcal[1] / 10) * 10) +
-        ' from the rate\u2019s 95% CI alone \u00b7 ' + mt.intake_days + ' intake days \u00b7 assumes ' +
-        num(mt.kcal_per_lb) + ' kcal/lb.'));
+        ' \u00b7 ' + mt.intake_days + ' intake days \u00b7 assumes ' + num(mt.kcal_per_lb) +
+        ' kcal/lb. The range covers rate uncertainty only, not logging error.'));
     } else {
       box.append(tile('Implied maintenance', 'Not available', null,
         'Needs at least ' + d.maintenance_needs_days + ' usable diary days; this window has ' + it.days + '.', true));
@@ -342,8 +347,8 @@ function renderTiles(d) {
 // -- reliability strip -------------------------------------------------------
 function renderReliability(d) {
   const box = clear($('reliability')), c = d.coverage, t = d.trend;
-  const cov = 'Coverage: ' + c.weighed + '/' + c.days + ' days weighed \u00b7 ' + c.logged + '/' + c.diary_days + ' days logged' +
-    (c.in_progress ? ' (today not counted)' : '');
+  const cov = 'Coverage: ' + c.weighed + '/' + c.days + ' days weighed \u00b7 ' + c.logged + '/' + c.diary_days + ' days logged (' + c.flagged + ' flagged)' +
+    (c.in_progress ? ' \u00b7 today not counted' : '');
   if (!t) {
     const u = d.trend_unavailable;
     const msg = u.reason === 'too_few'
@@ -439,6 +444,7 @@ function swatch(kind) {
   if (kind === 'hatch') { s.append(sv('defs', {}, hatch('sw-h'))); add('rect', {x: 3, y: 0, width: 12, height: 12, fill: 'url(#sw-h)'}); }
   if (kind === 'bar') add('rect', {x: 5, y: 1, width: 8, height: 11, fill: 'var(--s2-soft)'});
   if (kind === 'bar-flag') { add('rect', {x: 5, y: 3, width: 8, height: 9, fill: 'var(--mutedfill)'}); add('path', {d: 'M9 3V0h5l-1.5 1.5L14 3z', fill: 'var(--muted)'}); }
+  if (kind === 'flag') add('path', {d: 'M6 12V1h7l-2.2 2.5L13 6H6', fill: 'var(--muted)', stroke: 'var(--muted)', 'stroke-width': .8});
   if (kind === 'bar-today') add('rect', {x: 5, y: 1.5, width: 8, height: 10, fill: 'none', stroke: 'var(--s2)', 'stroke-dasharray': '2 2'});
   if (kind === 'imean') add('line', {x1: 1, x2: 17, y1: 6, y2: 6, stroke: 'var(--s2)', 'stroke-width': 2});
   if (kind === 'w-on') add('rect', {x: 4, y: 1, width: 10, height: 10, fill: 'var(--s1)'});
@@ -475,7 +481,7 @@ function drawCoverage(d, g) {
   clear($('cov')).append(svg);
   const has = (fn) => d.days.some(fn);
   legend('cov-legend', [['w-on', 'reading'], ['off', 'none'], ['d-on', 'logged'],
-    has((x) => x.flags.length) && ['d-half', 'under-logged (flagged)'],
+    has((x) => x.flags.length) && ['d-half', 'logged, flagged'],
     has((x) => x.diary === 'not_synced') && ['d-x', 'not synced'],
     has((x) => x.diary === 'in_progress') && ['d-today', 'today, in progress'],
     has((x) => x.disruption) && ['hatch', 'disruption period']]);
@@ -556,11 +562,11 @@ function drawIntake(d, g) {
     const path = 'M' + x + ' ' + base + 'V' + (top + rr) + 'Q' + x + ' ' + top + ' ' + (x + rr) + ' ' + top + 'H' + (x + bw - rr) +
       'Q' + (x + bw) + ' ' + top + ' ' + (x + bw) + ' ' + (top + rr) + 'V' + base + 'Z';
     if (day.diary === 'in_progress') svg.append(sv('path', {d: path, fill: 'none', stroke: 'var(--s2)', 'stroke-dasharray': '3 2'}));
-    else if (day.flags.length) {
-      svg.append(sv('path', {d: path, fill: 'var(--mutedfill)'}));
+    else {
+      svg.append(sv('path', {d: path, fill: day.probably_incomplete ? 'var(--mutedfill)' : 'var(--s2-soft)'}));
       const fx = g.cx(i), fy = top - 3;
-      if (g.slot >= 9) svg.append(sv('path', {d: 'M' + fx + ' ' + fy + 'v-8h6l-2 2.2 2 2.2h-6', fill: 'var(--muted)', stroke: 'var(--muted)', 'stroke-width': .8}));
-    } else svg.append(sv('path', {d: path, fill: 'var(--s2-soft)'}));
+      if (day.flags.length && g.slot >= 9) svg.append(sv('path', {d: 'M' + fx + ' ' + fy + 'v-8h6l-2 2.2 2 2.2h-6', fill: 'var(--muted)', stroke: 'var(--muted)', 'stroke-width': .8}));
+    }
   });
   xAxis(d, g, svg, base);
   // goal: dashed reference, one segment per run of days sharing a goal
@@ -587,9 +593,10 @@ function drawIntake(d, g) {
   }
   clear($('ichart')).append(svg);
   const has = (fn) => d.days.some(fn);
-  legend('i-legend', [['bar', 'daily kcal'], has((x) => x.flags.length) && ['bar-flag', 'under-logged (flagged, not in averages)'],
+  legend('i-legend', [['bar', 'daily kcal'], has((x) => x.flags.length) && ['flag', 'flagged, still counted'],
+    has((x) => x.probably_incomplete) && ['bar-flag', 'probably incomplete'],
     has((x) => x.diary === 'in_progress' && x.kcal != null) && ['bar-today', 'today so far'],
-    has((x) => x.kcal_mean7 != null) && ['imean', '7-day mean of unflagged days (drawn where at least 3 of the 7 count)'],
+    has((x) => x.kcal_mean7 != null) && ['imean', '7-day mean of logged days (drawn where at least 5 of the 7 are logged)'],
     has((x) => x.goal_kcal != null) && ['goal', 'goal'], has((x) => x.disruption) && ['hatch', 'disruption period'],
     has((x) => x.kcal == null) && ['none', 'empty slot = nothing logged or not synced, never zero']]);
 }
@@ -633,26 +640,32 @@ $('plots').addEventListener('keydown', (e) => {
 $('plots').addEventListener('blur', hideTip);
 
 // -- flagged days ------------------------------------------------------------
+const FLAG_PREVIEW = 12;
 function renderFlagged(d) {
-  const box = clear($('flagged')), r = d.flag_rules, it = d.intake;
-  const rules = 'Checks: fewer than ' + r.min_entries + ' entries, sodium under ' + r.min_sodium_mg + ' mg, fibre under ' +
-    r.min_fibre_g + ' g, or any quick-add.';
-  if (!d.flagged.length) {
+  const box = clear($('flagged')), r = d.flag_rules, it = d.intake, n = d.flagged.length;
+  const rules = 'Checks: fewer than ' + r.low_entries + ' entries with under ' + r.incomplete_kcal_pct +
+    '% of the goal logged is \u201cprobably incomplete\u201d; fewer than ' + r.low_entries +
+    ' entries with normal or high kcal is \u201ccoarsely logged\u201d; any quick-add is \u201cnutrients incomplete\u201d.';
+  if (!n) {
     box.append(el('p', {class: 'muted', text: 'No days in this window tripped a check. ' + rules}));
     return;
   }
-  box.append(el('ul', {class: 'flags scroll'}, d.flagged.map((f) => el('li', {}, el('b', {text: fd(f.date)}),
-    ' \u2014 ' + f.reasons.join(', ') + (f.kcal != null ? ' (' + num(f.kcal) + ' kcal logged)' : '') + ' \u2192 ' + f.verdict +
-    (f.in_disruption ? ' \u00b7 in a disruption period' : '')))));
-  let note;
-  if (it.flagged_excluded) {
-    note = plural(it.flagged_excluded, 'flagged day') + ' excluded from the intake average: ' +
-      (it.days ? num(it.avg_kcal) + ' kcal/day without ' + (it.flagged_excluded === 1 ? 'it' : 'them') + ' (' + plural(it.days, 'day') + ')'
-               : 'no unflagged days remain') +
-      ', ' + num(it.avg_kcal_with_flagged) + ' kcal/day with ' + (it.flagged_excluded === 1 ? 'it' : 'them') +
-      ' (' + plural(it.days_with_flagged, 'day') + ').';
-  } else note = 'These days were already outside the intake average (disruption period), so excluding them changes nothing.';
-  box.append(el('p', {class: 'small', text: note}), el('p', {class: 'muted small', text: rules}));
+  const item = (f) => el('li', {}, el('b', {text: fd(f.date)}),
+    ' \u2014 ' + f.reasons.join(', ') + (f.kcal != null ? ' (' + num(f.kcal) + ' kcal logged)' : '') + ' \u2192 ' + f.verdicts.join(', ') +
+    (f.in_disruption ? ' \u00b7 in a disruption period' : ''));
+  const list = el('ul', {class: 'flags'}, d.flagged.slice(0, S.showAllFlags ? n : FLAG_PREVIEW).map(item));
+  box.append(list);
+  if (n > FLAG_PREVIEW) {
+    box.append(el('p', {class: 'small'}, 'Showing ' + (S.showAllFlags ? n : FLAG_PREVIEW) + ' of ' + n + ' \u00b7 ',
+      el('button', {class: 'link', type: 'button', text: S.showAllFlags ? 'show fewer' : 'show all',
+        on: {click: () => { S.showAllFlags = !S.showAllFlags; renderFlagged(d); }}})));
+  }
+  const wo = it.without_incomplete;
+  box.append(el('p', {class: 'small', text: 'Flagged days stay in the intake average. ' + (wo
+    ? 'Without the ' + plural(it.incomplete_days, 'probably incomplete day') + ' it is ' + num(wo.avg_kcal) + ' kcal/day (' +
+      plural(wo.days, 'day') + ') instead of ' + num(it.avg_kcal) + ' (' + plural(it.days, 'day') + ').'
+    : 'None in the average is probably incomplete, so there is no stricter figure to compare.')}),
+    el('p', {class: 'muted small', text: rules}));
 }
 
 // -- disruption periods ------------------------------------------------------
@@ -715,7 +728,8 @@ function renderDetails(d) {
       ['Mann\u2013Kendall S', String(mk.s)], ['Mann\u2013Kendall var(S)', num(mk.var_s, 2) + ' (tie-corrected)'],
       ['Mann\u2013Kendall z', num(mk.z, 3)], ['Mann\u2013Kendall tau', num(mk.tau, 3)],
       ['Mann\u2013Kendall p', pval(mk.p_value) + ' (no autocorrelation correction, so optimistic for daily weights)'],
-      ['MDE at 80% power', num(t.mde_per_week, 3) + ' lb/week (2.80 \u00d7 HAC SE, two-sided 5%)'],
+      ['MDE', num(t.mde_per_week, 3) + ' lb/week at 80% power (2.80 \u00d7 HAC SE) \u2014 observed ' +
+        num(o.slope_per_week, 3) + (t.detectable ? ' clears it' : ' does not clear it')],
       ['Mean weight in fit', num(t.mean_weight_lb, 2) + ' lb (basis for %bw/week)'],
     ], true));
   }
@@ -737,7 +751,7 @@ function renderDetails(d) {
 // -- footer, CSV -------------------------------------------------------------
 function csv(d) {
   const cols = ['date', 'weight_lb', 'readings', 'mean7_lb', 'mean7_days', 'diary', 'kcal', 'protein', 'carbs', 'fat', 'fibre', 'sodium',
-    'entry_count', 'quick_adds', 'goal_kcal', 'kcal_mean7', 'flags', 'disruption', 'in_fit', 'in_intake_average'];
+    'entry_count', 'quick_adds', 'goal_kcal', 'kcal_mean7', 'flags', 'probably_incomplete', 'disruption', 'in_fit', 'in_intake_average'];
   const cell = (v) => {
     if (v == null) return '';
     let s = Array.isArray(v) ? v.join('; ') : String(v);

@@ -191,8 +191,8 @@ A window selector (14, 30 or 90 days) scopes everything on the page. The window 
 | Tiles | 7-day mean (with the change against 7 and 28 days ago), rate (OLS, lb/week and % body weight, 95% CI), intake gap against goal, implied maintenance |
 | Reliability strip | Coverage, the detection floor (smallest rate the window can detect at 80% power), and whether OLS, Theil–Sen and Mann–Kendall agree on direction |
 | Coverage strip | One cell per day for weight and diary: reading / none, logged / under-logged / unlogged / not synced |
-| Charts | Daily readings, 7-day mean (broken at gaps, never interpolated) and OLS fit; daily kcal bars with the goal and a 7-day mean. Unlogged days are empty slots, not zero bars |
-| Flagged days | Logged days that look under-logged: fewer than 10 entries, sodium under 500 mg, fibre under 10 g, or any Quick Add. They are left out of the intake average; the page gives the average with and without them |
+| Charts | Daily readings, 7-day mean (broken at gaps, never interpolated) and OLS fit; daily kcal bars with the goal and a 7-day mean of logged days (drawn where at least 5 of the 7 are logged). Unlogged days are empty slots, not zero bars |
+| Flagged days | Logged days with a logging-quality note. Fewer than 5 entries and under 60% of the goal logged is "probably incomplete"; fewer than 5 entries with normal or high kcal is "coarsely logged"; any Quick Add is "nutrients incomplete". Flagged days stay in the intake average |
 | Disruption periods | Date ranges (holidays, illness) you add or remove. Their days are hatched on the charts and left out of every fit and of the intake average |
 | Details | Full statistics, all readings, all diary totals, and a CSV download of the window |
 
@@ -200,7 +200,8 @@ How the numbers are made:
 
 - Fits use one point per day (the mean of that day's readings) and need at least 8 days with a reading outside disruption periods. With fewer, the rate, maintenance and reliability figures are not shown.
 - Detection floor = 2.80 × the HAC standard error of the weekly slope (two-sided 5%, 80% power).
-- Implied maintenance = average intake − weekly rate ÷ 7 × 3,500 kcal/lb. Its range comes from the rate's confidence interval only; it needs at least 7 usable diary days.
+- The intake average covers every complete, logged day outside disruption periods, flagged or not. The tile also gives the figure without the "probably incomplete" days as a sensitivity check.
+- Implied maintenance = that average intake − weekly rate ÷ 7 × 3,500 kcal/lb. Its range covers the rate's confidence interval only, not logging error; it needs at least 7 logged days.
 - The goal is the current MFP goal for each weekday; past goal changes are not tracked.
 - "Stale" means no successful sync for 36 hours. A failed or stale sync shows a banner and the last-known data.
 

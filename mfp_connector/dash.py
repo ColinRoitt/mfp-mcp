@@ -8,8 +8,9 @@ Rules that shape the numbers:
   as logged, flagged or missing.
 - Weight fits use one point per day (mean of that day's readings), x = days
   since the window start, and skip every day inside a disruption period.
-- The intake average uses complete, logged, unflagged days outside disruption
-  periods. Unlogged days are missing data, never zero.
+- The intake average uses every complete, logged day outside disruption
+  periods, flagged or not. Unlogged days are missing data, never zero. A
+  second figure without the "probably incomplete" days is a sensitivity check.
 """
 from __future__ import annotations
 
@@ -24,17 +25,16 @@ from .queries import QueryError
 WINDOWS = (14, 30, 90)
 MIN_READINGS = 8             # fewest days with a reading for a trend fit
 MIN_INTAKE_DAYS = 7          # fewest usable diary days for implied maintenance
-MIN_MEAN_DAYS = 3            # fewest usable diary days in a 7-day intake mean
+MIN_MEAN_DAYS = 5            # fewest logged days in a 7-day intake mean
 KCAL_PER_LB = 3500           # energy density assumed for weight change
 Z80 = 0.8416212335729143     # one-sided z for 80% power
 STALE_AFTER = timedelta(hours=36)
 MAX_DISRUPTIONS = 100
 MAX_LABEL = 60
 
-# Under-logging checks. Each: (key, test on the day's totals row).
-MIN_ENTRIES = 10
-MIN_SODIUM_MG = 500
-MIN_FIBRE_G = 10
+# Logging-quality checks (see day_flags).
+LOW_ENTRIES = 5              # fewer entries than this is a "low entry count"
+INCOMPLETE_KCAL_FRACTION = 0.6   # ...and below this share of the day's goal it is "probably incomplete"
 
 
 # -- disruption periods ------------------------------------------------------
@@ -94,34 +94,30 @@ def seed_disruptions(conn: sqlite3.Connection, seed: list[tuple[str, str, str]])
 
 # -- per-day checks ----------------------------------------------------------
 
-def _below(v: float, limit: float) -> str:
-    """A value under a limit, never rounded up to look as if it met it."""
-    return f"{v:.0f}" if round(v) < limit else f"{v:.1f}"
+def day_flags(t, goal_kcal: float | None) -> list[dict]:
+    """Checks a logged day tripped. ``t`` is a daily_totals row.
 
-
-def day_flags(t) -> list[dict]:
-    """Checks a logged day tripped. ``t`` is a daily_totals row."""
+    - incomplete: few entries AND kcal well under goal -> "probably incomplete";
+      the only kind left out of the sensitivity average.
+    - coarse: few entries but kcal normal or high (or no goal to compare with)
+      -> "coarsely logged"; flagged, never excluded.
+    - quick_add: any Quick Add -> "nutrients incomplete" (kcal are still counted).
+    """
     out = []
-    if t["entry_count"] < MIN_ENTRIES:
-        out.append({"check": "entries", "text": f"{t['entry_count']} entries"})
-    if t["sodium"] is None:
-        out.append({"check": "sodium", "text": "no sodium recorded"})
-    elif t["sodium"] < MIN_SODIUM_MG:
-        out.append({"check": "sodium", "text": f"{_below(t['sodium'], MIN_SODIUM_MG)} mg sodium"})
-    if t["fibre"] is None:
-        out.append({"check": "fibre", "text": "no fibre recorded"})
-    elif t["fibre"] < MIN_FIBRE_G:
-        out.append({"check": "fibre", "text": f"{_below(t['fibre'], MIN_FIBRE_G)} g fibre"})
+    n, kcal = t["entry_count"], t["kcal"]
+    if n < LOW_ENTRIES:
+        count = f"{n} entr{'y' if n == 1 else 'ies'}"
+        if goal_kcal and kcal is not None and kcal < INCOMPLETE_KCAL_FRACTION * goal_kcal:
+            out.append({"kind": "incomplete", "verdict": "probably incomplete",
+                        "text": f"{count}, {kcal:,.0f} kcal is {100 * kcal / goal_kcal:.0f}% of goal"})
+        else:
+            out.append({"kind": "coarse", "verdict": "coarsely logged",
+                        "text": count + ("" if goal_kcal else ", no goal to compare with")})
     if t["quick_add_count"]:
-        n = t["quick_add_count"]
-        out.append({"check": "quick_add", "text": f"{n} quick-add{'s' if n != 1 else ''}"})
+        q = t["quick_add_count"]
+        out.append({"kind": "quick_add", "verdict": "nutrients incomplete",
+                    "text": f"{q} quick-add{'s' if q != 1 else ''}"})
     return out
-
-
-def _verdict(flags: list[dict]) -> str:
-    if any(f["check"] != "quick_add" for f in flags):
-        return "probably under-logged"
-    return "nutrients incomplete"
 
 
 def _r(v, nd=1):
@@ -225,6 +221,9 @@ def window(conn: sqlite3.Connection, days: int, today: date, now: datetime | Non
         vals = [weights[k][0] for k in (d - timedelta(days=i) for i in range(7)) if k in weights]
         return _mean(vals), len(vals)
 
+    def goal_of(d: date) -> float | None:
+        return goals.get(queries.WEEKDAYS[d.weekday()])
+
     # Diary state for every day we may need (the window plus 6 days of lead-in).
     diary: dict[date, dict] = {}
     d = start - timedelta(days=6)
@@ -237,11 +236,13 @@ def window(conn: sqlite3.Connection, days: int, today: date, now: datetime | Non
         elif t["entry_count"] == 0:
             info = {"status": "unlogged", "flags": []}
         else:
-            info = {"status": "logged", "flags": day_flags(t)}
+            info = {"status": "logged", "flags": day_flags(t, goal_of(d))}
         info["t"] = t
         info["disrupted"] = disruption_of(d) is not None
-        info["usable"] = info["status"] == "logged" and not info["flags"] and not info["disrupted"] \
-            and t["kcal"] is not None
+        info["logged_kcal"] = t["kcal"] if info["status"] == "logged" else None
+        info["incomplete"] = any(f["kind"] == "incomplete" for f in info["flags"])
+        # in the intake average: every complete logged day outside a disruption, flagged or not
+        info["usable"] = info["logged_kcal"] is not None and not info["disrupted"]
         diary[d] = info
         d += timedelta(days=1)
 
@@ -251,7 +252,8 @@ def window(conn: sqlite3.Connection, days: int, today: date, now: datetime | Non
         info, t, dis = diary[d], diary[d]["t"], disruption_of(d)
         w = weights.get(d)
         m, m_n = mean7(d) if w else (None, 0)
-        recent = [diary[k]["t"]["kcal"] for k in (d - timedelta(days=j) for j in range(7)) if diary[k]["usable"]]
+        recent = [diary[k]["logged_kcal"] for k in (d - timedelta(days=j) for j in range(7))
+                  if diary[k]["logged_kcal"] is not None]
         has_entries = t is not None and t["entry_count"] > 0
         day = {
             "date": d.isoformat(),
@@ -264,11 +266,12 @@ def window(conn: sqlite3.Connection, days: int, today: date, now: datetime | Non
             "quick_adds": t["quick_add_count"] if t is not None else None,
             **{k: (_r(t[k]) if has_entries else None)
                for k in ("kcal", "protein", "carbs", "fat", "fibre", "sodium")},
-            # trailing 7-day mean of usable days; absent when too few of the 7 count
-            "kcal_mean7": _r(_mean(recent)) if len(recent) >= MIN_MEAN_DAYS and dis is None else None,
+            # trailing 7-day mean of all logged days; absent when too few of the 7 are logged
+            "kcal_mean7": _r(_mean(recent)) if len(recent) >= MIN_MEAN_DAYS else None,
             "kcal_mean7_days": len(recent),
-            "goal_kcal": goals.get(queries.WEEKDAYS[d.weekday()]),
+            "goal_kcal": goal_of(d),
             "flags": [f["text"] for f in info["flags"]],
+            "probably_incomplete": info["incomplete"],
             "disruption": dis["label"] if dis else None,
             "in_intake_average": info["usable"],
             "in_fit": bool(w) and dis is None,
@@ -279,8 +282,8 @@ def window(conn: sqlite3.Connection, days: int, today: date, now: datetime | Non
         if info["flags"]:
             flagged.append({
                 "date": day["date"], "kcal": day["kcal"], "entry_count": day["entry_count"],
-                "reasons": day["flags"], "verdict": _verdict(info["flags"]),
-                "in_disruption": dis is not None,
+                "reasons": day["flags"], "verdicts": list(dict.fromkeys(f["verdict"] for f in info["flags"])),
+                "probably_incomplete": info["incomplete"], "in_disruption": dis is not None,
             })
 
     # -- coverage
@@ -322,22 +325,23 @@ def window(conn: sqlite3.Connection, days: int, today: date, now: datetime | Non
             "weighed": n_weighed, "usable": len(fit_points), "needed": MIN_READINGS,
         }
 
-    # -- intake
+    # -- intake: all logged days lead; the figure without "probably incomplete" days is a sensitivity check
+    def intake_over(sel: list[dict]) -> dict:
+        goal_days = [x["goal_kcal"] for x in sel if x["goal_kcal"] is not None]
+        avg = _mean([x["kcal"] for x in sel])
+        goal_avg = _mean(goal_days) if sel and len(goal_days) == len(sel) else None
+        return {"avg_kcal": _r(avg, 0), "days": len(sel), "goal_kcal": _r(goal_avg, 0),
+                "goal_varies": len(set(goal_days)) > 1,
+                "gap_kcal": _r(avg - goal_avg, 0) if avg is not None and goal_avg is not None else None}
+
     usable = [x for x in out_days if x["in_intake_average"]]
-    with_flagged = [x for x in out_days
-                    if x["diary"] == "logged" and not x["disruption"] and x["kcal"] is not None]
-    goal_days = [x["goal_kcal"] for x in usable if x["goal_kcal"] is not None]
     avg = _mean([x["kcal"] for x in usable])
-    goal_avg = _mean(goal_days) if usable and len(goal_days) == len(usable) else None
+    n_incomplete = sum(1 for x in usable if x["probably_incomplete"])
     intake = {
-        "avg_kcal": _r(avg, 0),
-        "days": len(usable),
-        "goal_kcal": _r(goal_avg, 0),
-        "goal_varies": len(set(goal_days)) > 1,
-        "gap_kcal": _r(avg - goal_avg, 0) if avg is not None and goal_avg is not None else None,
-        "flagged_excluded": len(with_flagged) - len(usable),
-        "avg_kcal_with_flagged": _r(_mean([x["kcal"] for x in with_flagged]), 0),
-        "days_with_flagged": len(with_flagged),
+        **intake_over(usable),
+        "flagged_days": sum(1 for x in usable if x["flags"]),
+        "incomplete_days": n_incomplete,
+        "without_incomplete": intake_over([x for x in usable if not x["probably_incomplete"]]) if n_incomplete else None,
         "disrupted_excluded": sum(1 for x in out_days if x["diary"] == "logged" and x["disruption"]),
     }
 
@@ -369,6 +373,6 @@ def window(conn: sqlite3.Connection, days: int, today: date, now: datetime | Non
         "maintenance": maintenance,
         "maintenance_needs_days": MIN_INTAKE_DAYS,
         "flagged": sorted(flagged, key=lambda f: f["date"], reverse=True),
-        "flag_rules": {"min_entries": MIN_ENTRIES, "min_sodium_mg": MIN_SODIUM_MG, "min_fibre_g": MIN_FIBRE_G},
+        "flag_rules": {"low_entries": LOW_ENTRIES, "incomplete_kcal_pct": round(100 * INCOMPLETE_KCAL_FRACTION)},
         "disruptions": disruptions,
     }

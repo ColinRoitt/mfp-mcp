@@ -65,7 +65,7 @@ def test_trend_tiles_and_detection_floor(conn):
     assert t["detectable"] == (abs(t["ols"]["slope_per_week"]) >= t["mde_per_week"])
     assert t["directions_agree"] and set(t["directions"].values()) == {-1}
     assert w["intake"] == {"avg_kcal": 1700, "days": 14, "goal_kcal": 1900, "goal_varies": False, "gap_kcal": -200,
-                           "flagged_excluded": 0, "avg_kcal_with_flagged": 1700, "days_with_flagged": 14,
+                           "flagged_days": 0, "incomplete_days": 0, "without_incomplete": None,
                            "disrupted_excluded": 0}
     m = w["maintenance"]
     assert m["kcal"] == pytest.approx(1700 - t["ols"]["slope_per_week"] / 7 * 3500, abs=1)
@@ -111,25 +111,91 @@ def test_unlogged_and_unsynced_days_are_missing_not_zero(conn):
     assert (w["coverage"]["logged"], w["coverage"]["unlogged"], w["coverage"]["not_synced"]) == (12, 1, 1)
 
 
-@pytest.mark.parametrize("kwargs,reason,verdict", [
-    ({"entries": 9}, "9 entries", "probably under-logged"),
-    ({"sodium": 66.0}, "66 mg sodium", "probably under-logged"),
-    ({"fibre": 9.6}, "9.6 g fibre", "probably under-logged"),  # never rounded up to the limit
-    ({"fibre": None}, "no fibre recorded", "probably under-logged"),
-    ({"quick": 1}, "1 quick-add", "nutrients incomplete"),
-])
-def test_flag_rules(conn, kwargs, reason, verdict):
+def replace_day(conn, d: date, kcal, **kwargs):
+    conn.execute("DELETE FROM diary_entries WHERE date = ?", (d.isoformat(),))
+    conn.execute("DELETE FROM diary_days WHERE date = ?", (d.isoformat(),))
+    add_day(conn, d, kcal, **kwargs)
+
+
+BAD = date(2026, 3, 19)
+
+
+def test_low_entries_and_low_kcal_is_probably_incomplete(conn):
     fill(conn)
-    bad = date(2026, 3, 19)
-    conn.execute("DELETE FROM diary_entries WHERE date = ?", (bad.isoformat(),))
-    conn.execute("DELETE FROM diary_days WHERE date = ?", (bad.isoformat(),))
-    add_day(conn, bad, 900, **kwargs)
+    replace_day(conn, BAD, 900, entries=3)  # 47% of the 1,900 goal
     w = dash.window(conn, 14, TODAY, NOW)
-    assert w["flagged"] == [{"date": "2026-03-19", "kcal": 900, "entry_count": kwargs.get("entries", 12),
-                             "reasons": [reason], "verdict": verdict, "in_disruption": False}]
+    assert w["flagged"] == [{"date": "2026-03-19", "kcal": 900, "entry_count": 3,
+                             "reasons": ["3 entries, 900 kcal is 47% of goal"], "verdicts": ["probably incomplete"],
+                             "probably_incomplete": True, "in_disruption": False}]
     it = w["intake"]
-    assert (it["avg_kcal"], it["days"], it["flagged_excluded"]) == (1700, 13, 1)
-    assert it["avg_kcal_with_flagged"] == round((13 * 1700 + 900) / 14) and it["days_with_flagged"] == 14
+    # the headline average keeps the day; only the sensitivity figure drops it
+    assert (it["avg_kcal"], it["days"]) == (round((13 * 1700 + 900) / 14), 14)
+    assert (it["flagged_days"], it["incomplete_days"]) == (1, 1)
+    assert it["without_incomplete"] == {"avg_kcal": 1700, "days": 13, "goal_kcal": 1900, "goal_varies": False,
+                                        "gap_kcal": -200}
+    assert w["maintenance"]["intake_days"] == 14
+
+
+@pytest.mark.parametrize("kcal", [1140, 1900, 3000])  # at 60% of goal, at goal, well over
+def test_low_entries_with_normal_or_high_kcal_is_flagged_but_never_excluded(conn, kcal):
+    fill(conn)
+    replace_day(conn, BAD, kcal, entries=2)
+    w = dash.window(conn, 14, TODAY, NOW)
+    assert [(f["reasons"], f["verdicts"], f["probably_incomplete"]) for f in w["flagged"]] == \
+        [(["2 entries"], ["coarsely logged"], False)]
+    day = next(d for d in w["days"] if d["date"] == "2026-03-19")
+    assert day["in_intake_average"] and not day["probably_incomplete"]
+    it = w["intake"]
+    assert (it["avg_kcal"], it["days"]) == (round((13 * 1700 + kcal) / 14), 14)
+    assert it["flagged_days"] == 1 and it["incomplete_days"] == 0 and it["without_incomplete"] is None
+    assert w["maintenance"]["kcal"] == pytest.approx(
+        (13 * 1700 + kcal) / 14 - w["trend"]["ols"]["slope_per_week"] / 7 * 3500, abs=1)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"entries": 5, "kcal": 600},                    # low kcal alone is not a flag: enough entries
+    {"entries": 12, "fibre": 2.0, "kcal": 1700},     # the standalone fibre rule is gone
+    {"entries": 12, "sodium": 60.0, "kcal": 1700},   # and so is the sodium rule
+    {"entries": 12, "fibre": None, "kcal": 1700},
+])
+def test_days_that_are_no_longer_flagged(conn, kwargs):
+    fill(conn)
+    replace_day(conn, BAD, kwargs.pop("kcal"), **kwargs)
+    w = dash.window(conn, 14, TODAY, NOW)
+    assert w["flagged"] == [] and w["coverage"]["flagged"] == 0 and w["intake"]["days"] == 14
+
+
+def test_quick_add_is_nutrients_incomplete_and_still_counted(conn):
+    fill(conn)
+    replace_day(conn, BAD, 2400, entries=12, quick=2)
+    replace_day(conn, date(2026, 3, 20), 2000, entries=1, quick=1)
+    w = dash.window(conn, 14, TODAY, NOW)
+    assert [(f["date"], f["reasons"], f["verdicts"]) for f in w["flagged"]] == [
+        ("2026-03-20", ["1 entry", "1 quick-add"], ["coarsely logged", "nutrients incomplete"]),
+        ("2026-03-19", ["2 quick-adds"], ["nutrients incomplete"]),
+    ]
+    assert w["intake"]["days"] == 14 and w["intake"]["flagged_days"] == 2 and w["intake"]["without_incomplete"] is None
+
+
+def test_low_entries_without_a_goal_is_coarse_not_incomplete(conn):
+    fill(conn)
+    conn.execute("DELETE FROM goals")
+    replace_day(conn, BAD, 300, entries=2)
+    w = dash.window(conn, 14, TODAY, NOW)
+    assert w["flagged"][0]["reasons"] == ["2 entries, no goal to compare with"]
+    assert w["flagged"][0]["verdicts"] == ["coarsely logged"] and w["intake"]["gap_kcal"] is None
+
+
+def test_intake_rolling_mean_uses_all_logged_days_and_needs_five_of_seven(conn):
+    fill(conn, days=21)  # a week of lead-in before the window
+    replace_day(conn, BAD, 3100, entries=2)  # flagged, still in the mean
+    for d in ("2026-03-24", "2026-03-25", "2026-03-26"):
+        conn.execute("DELETE FROM diary_entries WHERE date = ?", (d,))
+        conn.execute("UPDATE diary_days SET entry_count = 0 WHERE date = ?", (d,))
+    days = {d["date"]: d for d in dash.window(conn, 14, TODAY, NOW)["days"]}
+    assert days["2026-03-19"]["kcal_mean7"] == 1900 and days["2026-03-19"]["kcal_mean7_days"] == 7
+    assert days["2026-03-25"]["kcal_mean7"] == 1980 and days["2026-03-25"]["kcal_mean7_days"] == 5
+    assert days["2026-03-26"]["kcal_mean7"] is None and days["2026-03-26"]["kcal_mean7_days"] == 4
 
 
 def test_disruption_excludes_days_from_fits_and_intake(conn):
